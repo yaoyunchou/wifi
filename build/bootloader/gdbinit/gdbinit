@@ -1,0 +1,2 @@
+source D:/work/work/test/esp32/wifi/build/bootloader/gdbinit/symbols
+source D:/work/work/test/esp32/wifi/build/bootloader/gdbinit/connect
