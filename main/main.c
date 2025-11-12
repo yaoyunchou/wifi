@@ -162,13 +162,13 @@ static void perform_http_request(void)
         if (err == ESP_ERR_HTTP_CONNECT) {
             ESP_LOGE(TAG, "错误类型: 连接失败");
             ESP_LOGE(TAG, "可能原因: 服务器不可达、端口错误、防火墙阻止");
-        } else if (err == ESP_ERR_HTTP_TIMEOUT) {
-            ESP_LOGE(TAG, "错误类型: 请求超时");
-            ESP_LOGE(TAG, "建议: 增加超时时间或检查网络连接");
         } else if (err == ESP_ERR_HTTP_WRITE_DATA) {
             ESP_LOGE(TAG, "错误类型: 写入数据失败");
         } else if (err == ESP_ERR_HTTP_FETCH_HEADER) {
             ESP_LOGE(TAG, "错误类型: 获取响应头失败");
+        } else if (err == ESP_ERR_TIMEOUT) {
+            ESP_LOGE(TAG, "错误类型: 请求超时");
+            ESP_LOGE(TAG, "建议: 增加超时时间或检查网络连接");
         }
         
         ESP_LOGE(TAG, "========================================");
