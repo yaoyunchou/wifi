@@ -10,6 +10,8 @@
 #include "nvs_flash.h"
 #include "esp_http_client.h"
 #include "esp_timer.h"
+#include "esp_sleep.h"
+#include "driver/gpio.h"
 
 // WiFi配置 - 请修改为你的WiFi信息
 #define WIFI_SSID      "yao"
@@ -23,7 +25,32 @@
 // 定时器配置
 #define HTTP_INTERVAL_SEC 30  // HTTP请求间隔（秒）
 
+// 功耗监控配置
+#define POWER_MONITOR_INTERVAL_SEC 60  // 功耗统计输出间隔（秒）
+
 static const char *TAG = "WIFI_HTTP";
+
+// ==================== 功耗统计相关 ====================
+
+/* ESP32-C3 典型功耗数据（毫安，基于3.3V供电）
+ * 注意：实际功耗会因硬件、信号强度、环境等因素而有所不同
+ */
+#define POWER_WIFI_IDLE_MA        65   // WiFi连接但空闲时的功耗（mA）
+#define POWER_WIFI_TX_MA          100  // WiFi发送数据时的功耗（mA）
+#define POWER_HTTP_REQUEST_MA     100  // HTTP请求时的功耗（mA）
+#define POWER_CPU_IDLE_MA         20   // CPU空闲时的功耗（mA）
+#define POWER_DEEP_SLEEP_UA       100  // 深度睡眠时的功耗（μA，未使用）
+
+// 功耗统计结构体
+typedef struct {
+    uint64_t wifi_idle_time_us;      // WiFi空闲时间（微秒）
+    uint64_t http_request_time_us;   // HTTP请求时间（微秒）
+    uint64_t total_time_us;          // 总运行时间（微秒）
+    uint32_t http_request_count;     // HTTP请求次数
+    uint64_t start_time_us;          // 启动时间（微秒）
+} power_stats_t;
+
+static power_stats_t s_power_stats = {0};
 
 /* FreeRTOS事件组用于同步WiFi连接状态 */
 static EventGroupHandle_t s_wifi_event_group;
@@ -104,9 +131,70 @@ esp_err_t http_event_handler(esp_http_client_event_t *evt)
     return ESP_OK;
 }
 
+/* 计算并输出功耗统计 */
+static void print_power_stats(void)
+{
+    // 获取当前时间
+    uint64_t current_time_us = esp_timer_get_time();
+    s_power_stats.total_time_us = current_time_us - s_power_stats.start_time_us;
+    
+    // 计算各状态的时间（微秒转秒）
+    double wifi_idle_time_s = s_power_stats.wifi_idle_time_us / 1000000.0;
+    double http_request_time_s = s_power_stats.http_request_time_us / 1000000.0;
+    double total_time_s = s_power_stats.total_time_us / 1000000.0;
+    
+    // 计算各状态的平均电流（mA）
+    double avg_wifi_idle_current = (wifi_idle_time_s > 0) ? POWER_WIFI_IDLE_MA : 0;
+    double avg_http_current = (http_request_time_s > 0) ? POWER_HTTP_REQUEST_MA : 0;
+    
+    // 计算加权平均电流（mA）
+    double avg_current_ma = 0;
+    if (total_time_s > 0) {
+        avg_current_ma = (wifi_idle_time_s * POWER_WIFI_IDLE_MA + 
+                         http_request_time_s * POWER_HTTP_REQUEST_MA) / total_time_s;
+    }
+    
+    // 计算功耗（mAh = 平均电流(mA) × 时间(小时)）
+    double power_consumption_mah = avg_current_ma * (total_time_s / 3600.0);
+    
+    // 计算一天的功耗（mAh）
+    double power_per_day_mah = avg_current_ma * 24.0;
+    
+    // 计算一天的功耗（mWh，假设3.3V供电）
+    double power_per_day_mwh = power_per_day_mah * 3.3;
+    
+    // 输出功耗统计
+    ESP_LOGI(TAG, "========================================");
+    ESP_LOGI(TAG, "📊 功耗统计信息");
+    ESP_LOGI(TAG, "========================================");
+    ESP_LOGI(TAG, "运行时间: %.2f 小时 (%.0f 秒)", total_time_s / 3600.0, total_time_s);
+    ESP_LOGI(TAG, "HTTP请求次数: %lu", s_power_stats.http_request_count);
+    ESP_LOGI(TAG, "WiFi空闲时间: %.2f 秒 (%.1f%%)", wifi_idle_time_s, 
+             (total_time_s > 0) ? (wifi_idle_time_s / total_time_s * 100) : 0);
+    ESP_LOGI(TAG, "HTTP请求时间: %.2f 秒 (%.1f%%)", http_request_time_s,
+             (total_time_s > 0) ? (http_request_time_s / total_time_s * 100) : 0);
+    ESP_LOGI(TAG, "----------------------------------------");
+    ESP_LOGI(TAG, "平均电流: %.2f mA", avg_current_ma);
+    ESP_LOGI(TAG, "已消耗电量: %.2f mAh", power_consumption_mah);
+    ESP_LOGI(TAG, "----------------------------------------");
+    ESP_LOGI(TAG, "📈 一天功耗估算:");
+    ESP_LOGI(TAG, "  电量消耗: %.2f mAh/天", power_per_day_mah);
+    ESP_LOGI(TAG, "  能量消耗: %.2f mWh/天", power_per_day_mwh);
+    ESP_LOGI(TAG, "  平均电流: %.2f mA", avg_current_ma);
+    ESP_LOGI(TAG, "========================================");
+}
+
+/* 功耗监控定时器回调 */
+void power_monitor_timer_callback(void* arg)
+{
+    print_power_stats();
+}
+
 /* 执行HTTP GET请求 */
 static void perform_http_request(void)
 {
+    uint64_t request_start_time = esp_timer_get_time();
+    
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "开始发送HTTP请求到: %s", HTTP_URL);
     ESP_LOGI(TAG, "超时时间: %d 毫秒", HTTP_TIMEOUT_MS);
@@ -252,7 +340,14 @@ void app_main(void)
     if (bits & WIFI_CONNECTED_BIT) {
         ESP_LOGI(TAG, "WiFi连接成功！");
         
-        // 创建定时器，每HTTP_INTERVAL_SEC秒执行一次HTTP请求
+        // 初始化功耗统计
+        s_power_stats.start_time_us = esp_timer_get_time();
+        s_power_stats.total_time_us = 0;
+        s_power_stats.wifi_idle_time_us = 0;
+        s_power_stats.http_request_time_us = 0;
+        s_power_stats.http_request_count = 0;
+        
+        // 创建HTTP请求定时器
         const esp_timer_create_args_t timer_args = {
             .callback = &http_timer_callback,
             .name = "http_timer"
@@ -261,7 +356,17 @@ void app_main(void)
         ESP_ERROR_CHECK(esp_timer_create(&timer_args, &http_timer));
         ESP_ERROR_CHECK(esp_timer_start_periodic(http_timer, HTTP_INTERVAL_SEC * 1000000));
         
+        // 创建功耗监控定时器
+        const esp_timer_create_args_t power_monitor_timer_args = {
+            .callback = &power_monitor_timer_callback,
+            .name = "power_monitor_timer"
+        };
+        esp_timer_handle_t power_monitor_timer;
+        ESP_ERROR_CHECK(esp_timer_create(&power_monitor_timer_args, &power_monitor_timer));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(power_monitor_timer, POWER_MONITOR_INTERVAL_SEC * 1000000));
+        
         ESP_LOGI(TAG, "定时器已启动，每 %d 秒发送一次HTTP请求", HTTP_INTERVAL_SEC);
+        ESP_LOGI(TAG, "功耗监控已启动，每 %d 秒输出一次功耗统计", POWER_MONITOR_INTERVAL_SEC);
         
         // 立即执行一次HTTP请求
         perform_http_request();
