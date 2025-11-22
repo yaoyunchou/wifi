@@ -2,6 +2,89 @@
 
 ## 2024-12-19（最新更新）
 
+### 修复HTTPS连接问题（第二次修复）
+- **问题**：HTTPS连接失败，错误提示"No server verification option set in esp_tls_cfg_t structure"
+- **错误信息**：
+  ```
+  E (6424) esp-tls-mbedtls: No server verification option set in esp_tls_cfg_t structure
+  E (6424) esp-tls-mbedtls: Failed to set client configurations, returned [0x8017] (ESP_ERR_MBEDTLS_SSL_SETUP_FAILED)
+  E (6434) esp-tls: create_ssl_handle failed
+  ```
+- **原因**：
+  - ESP-IDF v5.5.1 的 API 与之前版本不同
+  - `esp_http_client_config_t` 结构体没有 `tls_cfg` 成员
+  - `ESP_TLS_CFG_DEFAULT()` 宏不存在
+  - 需要在 `sdkconfig` 中启用相关配置选项
+- **修复步骤**：
+  1. 在 `sdkconfig` 中启用：
+     - `CONFIG_ESP_TLS_INSECURE=y` - 允许不安全的TLS选项
+     - `CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY=y` - 跳过服务器证书验证
+  2. 在代码中设置：
+     - `skip_cert_common_name_check = true` - 跳过证书通用名称检查
+  3. **不需要**在代码中配置 `esp_tls_cfg_t` 结构体（ESP-IDF v5.5.1 会自动处理）
+- **最终配置**：
+  ```c
+  esp_http_client_config_t config = {
+      .url = HTTP_URL,
+      .event_handler = http_event_handler,
+      .timeout_ms = HTTP_TIMEOUT_MS,
+      .skip_cert_common_name_check = true,  // 跳过证书验证（用于测试）
+      .keep_alive_enable = true,
+      // ... 其他配置
+  };
+  ```
+- **注意**：
+  - 当前配置跳过证书验证，仅用于测试
+  - 生产环境建议启用证书验证以提高安全性
+  - 如果仍然失败，可以先使用 HTTP URL 测试基本功能
+
+### 修复HTTPS连接问题（第一次尝试）
+- **问题**：HTTPS连接失败，错误提示"No server verification option set in esp_tls_cfg_t structure"
+- **原因**：使用HTTPS时缺少TLS/SSL配置
+- **第一次修复尝试**：
+  - 尝试添加 `esp_tls.h` 头文件
+  - 尝试在HTTP客户端配置中添加 `esp_tls_cfg_t` 结构体配置
+  - 尝试设置 `skip_common_name = true` 和 `insecure = true`
+  - **结果**：编译失败，因为ESP-IDF v5.5.1的API不同
+- **经验教训**：ESP-IDF v5.x版本的API与v4.x不同，需要查看对应版本的文档
+
+### 优化WiFi切换逻辑
+- **改进**：
+  - 切换WiFi前先断开当前连接
+  - 添加适当的延迟确保操作完成
+  - 显示WiFi断开原因代码，便于调试
+
+## 2024-12-19（最新更新）
+
+### 添加多WiFi网络支持
+- **功能**：支持配置多个WiFi网络，如果第一个连不上会自动尝试第二个
+- **实现方式**：
+  - 使用WiFi配置数组存储多个WiFi网络（SSID和密码）
+  - 修改WiFi事件处理函数，在连接失败时自动切换到下一个WiFi
+  - 每个WiFi网络最多重试5次，失败后自动切换到下一个
+  - 所有WiFi都失败后才会设置失败标志
+- **配置方法**：
+  - 修改 `WIFI_NETWORK_COUNT` 定义WiFi网络数量
+  - 在 `wifi_networks` 数组中配置WiFi信息（按优先级排序）
+- **日志输出**：
+  - 显示当前尝试连接的WiFi名称
+  - 显示WiFi切换信息
+  - 显示成功连接的WiFi名称
+
+### 添加功耗监控功能
+- **功能**：自动统计和计算功耗，包括一天的功耗估算
+- **实现方式**：
+  - 记录WiFi空闲时间和HTTP请求时间
+  - 基于ESP32-C3典型功耗数据计算平均电流
+  - 每60秒自动输出功耗统计信息
+  - 计算一天的功耗估算（mAh和mWh）
+- **功耗数据**：
+  - WiFi空闲：65mA
+  - HTTP请求：100mA
+  - 自动计算加权平均电流
+
+## 2024-12-19（最新更新）
+
 ### 将所有文档中的ESP32改为ESP32-C3
 - **修改README.md**：
   - 将标题从"ESP32 WiFi 开发项目"改为"ESP32-C3 WiFi 开发项目"

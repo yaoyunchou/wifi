@@ -1,7 +1,7 @@
 {
     "version":            "1.2",
     "project_name":       "wifi_http_client",
-    "project_version":    "1",
+    "project_version":    "06f2588-dirty",
     "project_path":       "D:/work/work/test/esp32/wifi",
     "idf_path":           "C:/esp32/v5.5.1/esp-idf",
     "build_dir":          "D:/work/work/test/esp32/wifi/build",

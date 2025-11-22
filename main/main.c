@@ -10,18 +10,30 @@
 #include "nvs_flash.h"
 #include "esp_http_client.h"
 #include "esp_timer.h"
-#include "esp_sleep.h"
-#include "driver/gpio.h"
 
-// WiFi配置 - 请修改为你的WiFi信息
-#define WIFI_SSID      "yao"
-#define WIFI_PASSWORD  "20170402"
+// WiFi配置 - 支持多个WiFi网络，如果第一个连不上会自动尝试第二个
+#define WIFI_NETWORK_COUNT 2  // WiFi网络数量
 
+// WiFi网络配置结构体
+typedef struct {
+    const char* ssid;
+    const char* password;
+} wifi_network_t;
+
+// WiFi网络配置数组（按优先级排序，第一个优先连接）
+static const wifi_network_t wifi_networks[WIFI_NETWORK_COUNT] = {
+    {"yao", "20170402"},           // 第一个WiFi（优先）
+    {"cheng", "20170402"},  // 第二个WiFi（备用，请修改为实际的WiFi名称和密码）
+};
+// 设备：
+//  6bbff168-631d-48f5-b8d7-3ab6d7808785 测试
+//  9159e4a3-0eca-45e2-a52b-a442c0050241 看家
 // HTTP请求配置
 // #define HTTP_URL       "https://open.feishu.cn/anycross/trigger/callback/MGY2NTlmYjVlNjE1OGMzZmMzMDcxNmZlOWYxMjQyMTMy"  // 测试URL，可修改为你的服务器地址
-#define HTTP_URL       "http://192.168.137.1:8080/api/v1/health"  // 测试URL，可修改为你的服务器地址
+// #define HTTP_URL       "https://nestapi.xfysj.top/xcx/api/v1/esp32/health/6bbff168-631d-48f5-b8d7-3ab6d7808785"  // 测试URL，可修改为你的服务器地址
+#define HTTP_URL       "http://192.168.137.1:8080/api/v1/esp32/health/6bbff168-631d-48f5-b8d7-3ab6d7808785"  // 测试URL，可修改为你的服务器地址
 #define HTTP_TIMEOUT_MS 5000  // HTTP请求超时时间（毫秒）
-
+// 6bbff168-631d-48f5-b8d7-3ab6d7808785
 // 定时器配置
 #define HTTP_INTERVAL_SEC 30  // HTTP请求间隔（秒）
 
@@ -46,7 +58,6 @@ typedef struct {
     uint64_t wifi_idle_time_us;      // WiFi空闲时间（微秒）
     uint64_t http_request_time_us;   // HTTP请求时间（微秒）
     uint64_t total_time_us;          // 总运行时间（微秒）
-    uint32_t http_request_count;     // HTTP请求次数
     uint64_t start_time_us;          // 启动时间（微秒）
 } power_stats_t;
 
@@ -59,29 +70,72 @@ static EventGroupHandle_t s_wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
 
-static int s_retry_num = 0;
+static int s_retry_num = 0;              // 当前WiFi的重试次数
+static int s_current_wifi_index = 0;     // 当前尝试的WiFi索引（0表示第一个）
 
 /* WiFi最大重连次数 */
-#define MAX_RETRY 5
+#define MAX_RETRY 5  // 每个WiFi网络最多重试5次
 
 /* WiFi事件处理函数 */
 static void event_handler(void* arg, esp_event_base_t event_base,
                                 int32_t event_id, void* event_data)
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        // WiFi启动后，尝试连接第一个网络
+        s_current_wifi_index = 0;
+        s_retry_num = 0;
+        ESP_LOGI(TAG, "开始连接WiFi [%s]...", wifi_networks[s_current_wifi_index].ssid);
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t* disconnected = (wifi_event_sta_disconnected_t*) event_data;
+        ESP_LOGI(TAG, "WiFi断开连接 [%s]，原因: %d", 
+                 wifi_networks[s_current_wifi_index].ssid, disconnected->reason);
+        
         if (s_retry_num < MAX_RETRY) {
+            // 重试当前WiFi
+            vTaskDelay(pdMS_TO_TICKS(1000));  // 等待1秒再重试
             esp_wifi_connect();
             s_retry_num++;
-            ESP_LOGI(TAG, "重试连接WiFi (%d/%d)", s_retry_num, MAX_RETRY);
+            ESP_LOGI(TAG, "重试连接WiFi [%s] (%d/%d)", 
+                     wifi_networks[s_current_wifi_index].ssid, s_retry_num, MAX_RETRY);
         } else {
-            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+            // 当前WiFi重试失败，尝试下一个WiFi
+            s_current_wifi_index++;
+            if (s_current_wifi_index < WIFI_NETWORK_COUNT) {
+                // 先断开当前连接
+                esp_wifi_disconnect();
+                vTaskDelay(pdMS_TO_TICKS(100));  // 等待100ms确保断开完成
+                
+                // 切换到下一个WiFi
+                wifi_config_t wifi_config = {
+                    .sta = {
+                        .ssid = "",
+                        .password = "",
+                        .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+                    },
+                };
+                strncpy((char*)wifi_config.sta.ssid, wifi_networks[s_current_wifi_index].ssid, 
+                        sizeof(wifi_config.sta.ssid) - 1);
+                strncpy((char*)wifi_config.sta.password, wifi_networks[s_current_wifi_index].password, 
+                        sizeof(wifi_config.sta.password) - 1);
+                
+                ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+                s_retry_num = 0;
+                ESP_LOGI(TAG, "WiFi [%s] 连接失败，切换到WiFi [%s]，开始连接...", 
+                         wifi_networks[s_current_wifi_index - 1].ssid,
+                         wifi_networks[s_current_wifi_index].ssid);
+                vTaskDelay(pdMS_TO_TICKS(500));  // 等待500ms再连接
+                esp_wifi_connect();
+            } else {
+                // 所有WiFi都尝试失败
+                ESP_LOGE(TAG, "所有WiFi网络连接失败（已尝试 %d 个网络）", WIFI_NETWORK_COUNT);
+                xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+            }
         }
-        ESP_LOGI(TAG, "WiFi连接失败");
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
-        ESP_LOGI(TAG, "获得IP地址:" IPSTR, IP2STR(&event->ip_info.ip));
+        ESP_LOGI(TAG, "成功连接到WiFi [%s]，获得IP地址: " IPSTR, 
+                 wifi_networks[s_current_wifi_index].ssid, IP2STR(&event->ip_info.ip));
         s_retry_num = 0;
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
     }
@@ -143,10 +197,6 @@ static void print_power_stats(void)
     double http_request_time_s = s_power_stats.http_request_time_us / 1000000.0;
     double total_time_s = s_power_stats.total_time_us / 1000000.0;
     
-    // 计算各状态的平均电流（mA）
-    double avg_wifi_idle_current = (wifi_idle_time_s > 0) ? POWER_WIFI_IDLE_MA : 0;
-    double avg_http_current = (http_request_time_s > 0) ? POWER_HTTP_REQUEST_MA : 0;
-    
     // 计算加权平均电流（mA）
     double avg_current_ma = 0;
     if (total_time_s > 0) {
@@ -163,12 +213,15 @@ static void print_power_stats(void)
     // 计算一天的功耗（mWh，假设3.3V供电）
     double power_per_day_mwh = power_per_day_mah * 3.3;
     
+    // 计算预期HTTP请求次数（基于定时器间隔）
+    uint32_t expected_requests = (uint32_t)(total_time_s / HTTP_INTERVAL_SEC);
+    
     // 输出功耗统计
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "📊 功耗统计信息");
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "运行时间: %.2f 小时 (%.0f 秒)", total_time_s / 3600.0, total_time_s);
-    ESP_LOGI(TAG, "HTTP请求次数: %lu", s_power_stats.http_request_count);
+    ESP_LOGI(TAG, "预期HTTP请求次数: %lu (每%d秒一次)", expected_requests, HTTP_INTERVAL_SEC);
     ESP_LOGI(TAG, "WiFi空闲时间: %.2f 秒 (%.1f%%)", wifi_idle_time_s, 
              (total_time_s > 0) ? (wifi_idle_time_s / total_time_s * 100) : 0);
     ESP_LOGI(TAG, "HTTP请求时间: %.2f 秒 (%.1f%%)", http_request_time_s,
@@ -203,11 +256,11 @@ static void perform_http_request(void)
         .url = HTTP_URL,
         .event_handler = http_event_handler,
         .timeout_ms = HTTP_TIMEOUT_MS,
-        .skip_cert_common_name_check = false,  // HTTP不需要证书检查
-        .keep_alive_enable = true,              // 启用HTTP Keep-Alive
-        .keep_alive_idle = 5,                   // Keep-Alive空闲时间（秒）
-        .keep_alive_interval = 5,               // Keep-Alive探测间隔（秒）
-        .keep_alive_count = 3,                  // Keep-Alive探测次数
+        .skip_cert_common_name_check = true,  // 跳过证书通用名称检查（用于测试，生产环境建议设为false）
+        .keep_alive_enable = true,             // 启用HTTP Keep-Alive
+        .keep_alive_idle = 5,                  // Keep-Alive空闲时间（秒）
+        .keep_alive_interval = 5,              // Keep-Alive探测间隔（秒）
+        .keep_alive_count = 3,                 // Keep-Alive探测次数
     };
     
     esp_http_client_handle_t client = esp_http_client_init(&config);
@@ -262,6 +315,15 @@ static void perform_http_request(void)
         ESP_LOGE(TAG, "========================================");
     }
     
+    // 统计HTTP请求时间
+    uint64_t request_end_time = esp_timer_get_time();
+    uint64_t request_duration = request_end_time - request_start_time;
+    s_power_stats.http_request_time_us += request_duration;
+    
+    // 更新总时间和WiFi空闲时间
+    s_power_stats.total_time_us = request_end_time - s_power_stats.start_time_us;
+    s_power_stats.wifi_idle_time_us = s_power_stats.total_time_us - s_power_stats.http_request_time_us;
+    
     esp_http_client_cleanup(client);
 }
 
@@ -302,18 +364,23 @@ static void wifi_init_sta(void)
                                                         NULL,
                                                         &instance_got_ip));
 
+    // 配置第一个WiFi网络
     wifi_config_t wifi_config = {
         .sta = {
-            .ssid = WIFI_SSID,
-            .password = WIFI_PASSWORD,
+            .ssid = "",
+            .password = "",
             .threshold.authmode = WIFI_AUTH_WPA2_PSK,
         },
     };
+    strncpy((char*)wifi_config.sta.ssid, wifi_networks[0].ssid, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char*)wifi_config.sta.password, wifi_networks[0].password, sizeof(wifi_config.sta.password) - 1);
+    
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "WiFi初始化完成，正在连接SSID: %s", WIFI_SSID);
+    ESP_LOGI(TAG, "WiFi初始化完成，配置了 %d 个WiFi网络", WIFI_NETWORK_COUNT);
+    ESP_LOGI(TAG, "正在连接第一个WiFi: %s", wifi_networks[0].ssid);
 }
 
 /* 主函数 */
@@ -345,7 +412,6 @@ void app_main(void)
         s_power_stats.total_time_us = 0;
         s_power_stats.wifi_idle_time_us = 0;
         s_power_stats.http_request_time_us = 0;
-        s_power_stats.http_request_count = 0;
         
         // 创建HTTP请求定时器
         const esp_timer_create_args_t timer_args = {
